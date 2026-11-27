@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "default_vendor": "temurin",
+  "offline_mirror_only": false,
+  "cache_ttl_seconds": 3600,
+  "aliases": {
+    "lts": "temurin@21",
+    "latest": "temurin@25"
+  },
+  "mirrors": {
+    "temurin": "",
+    "zulu": "",
+    "corretto": "",
+    "graalvm": ""
+  },
+  "manifest_url": "",
+  "releases": []
+}
