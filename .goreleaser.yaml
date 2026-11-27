@@ -1,0 +1,83 @@
+version: 2
+
+project_name: jvm
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - id: jvm
+    main: ./cmd/jvm
+    binary: jvm
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - windows
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.commit={{ .ShortCommit }}
+      - -X main.date={{ .Date }}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "SHA256SUMS"
+  algorithm: sha256
+
+brews:
+  - name: jvm
+    repository:
+      owner: h-t-a
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/h-t-a/JVM"
+    description: "Cross-platform, fail-closed Java Version Manager with multi-vendor and corporate mirror support"
+    license: "MIT"
+    skip_upload: "{{ if .Env.HOMEBREW_TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    install: |
+      bin.install "jvm"
+    caveats: |
+      Initialize your shell integration:
+        jvm init zsh --apply
+    test: |
+      system "#{bin}/jvm", "version"
+
+scoops:
+  - name: jvm
+    repository:
+      owner: h-t-a
+      name: scoop-bucket
+      token: "{{ .Env.SCOOP_BUCKET_GITHUB_TOKEN }}"
+    homepage: "https://github.com/h-t-a/JVM"
+    description: "Cross-platform, fail-closed Java Version Manager with multi-vendor and corporate mirror support"
+    license: "MIT"
+    skip_upload: "{{ if .Env.SCOOP_BUCKET_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    post_install:
+      - "& \"$dir\\jvm.exe\" init powershell --apply"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
