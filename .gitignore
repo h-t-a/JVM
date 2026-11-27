@@ -1,0 +1,30 @@
+# Build & release artifacts
+/bin/
+/dist/
+/jvm
+/jvm.exe
+coverage.out
+coverage.html
+
+# Downloaded archives & temporary files
+*.tar.gz
+*.tgz
+*.zip
+*.sha256
+*.tmp
+
+# Local secrets & overrides (Trellis Security Baseline)
+.env
+.env.*
+!.env.example
+.trellis_keys.json
+CLAUDE.local.md
+settings.local.json
+.claude/settings.local.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
