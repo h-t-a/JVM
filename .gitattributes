@@ -1,0 +1,18 @@
+* text=auto
+
+# Unix shell scripts must always use LF
+*.sh text eol=lf
+
+# Windows scripts must always use CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Go sources & configs use LF
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

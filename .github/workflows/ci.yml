@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main, "feat/*", "fix/*", "sec/*"]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run requirement-linked tests with race detector
+        run: go test -v -race -cover ./...
+
+      - name: Build native binary
+        run: go build -o jvm_smoke ./cmd/jvm
+
+      - name: Run binary smoke test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./jvm_smoke version
+          ./jvm_smoke doctor
+
+      - name: Run binary smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\jvm_smoke version
+          .\jvm_smoke doctor
+
+  cross-compile-and-lint:
+    name: Cross-Compile & Shell Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify 6-target CGO_ENABLED=0 cross-compilation
+        run: |
+          for target in darwin/arm64 darwin/amd64 windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Cross-compiling ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -o /dev/null ./cmd/jvm
+          done
+
+      - name: Lint install.sh with shellcheck
+        run: |
+          sh -n install.sh
+          shellcheck -s sh install.sh
