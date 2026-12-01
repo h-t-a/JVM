@@ -74,3 +74,17 @@ func TestReq001_09_InitScriptsAndIdempotentApply(t *testing.T) {
 		t.Fatalf("existing user profile content was lost")
 	}
 }
+
+// Verifies [REQ-002-04]: PowerShell --auto mode idempotently wraps global:prompt to invoke Invoke-JvmAutoUse.
+func TestReq002_04_PowerShellAutoWrapsPrompt(t *testing.T) {
+	script, err := shell.InitScript(shell.ShellPowerShell, `C:\Users\dev\.jvm`, true)
+	if err != nil {
+		t.Fatalf("InitScript powershell --auto error: %v", err)
+	}
+	if !strings.Contains(script, "function global:Invoke-JvmAutoUse") {
+		t.Fatalf("missing Invoke-JvmAutoUse in PowerShell --auto script:\n%s", script)
+	}
+	if !strings.Contains(script, "function global:prompt") || !strings.Contains(script, "__jvmOrigPrompt") {
+		t.Fatalf("PowerShell --auto script did not wrap global:prompt idempotently:\n%s", script)
+	}
+}

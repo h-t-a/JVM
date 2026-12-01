@@ -247,6 +247,17 @@ func InitScript(sh ShellType, jvmHome string, autoSwitch bool) (string, error) {
 			b.WriteString("    }\n")
 			b.WriteString("  }\n")
 			b.WriteString("}\n")
+			b.WriteString("if (-not (Test-Path Function:\\global:__jvmOrigPrompt)) {\n")
+			b.WriteString("  Copy-Item Function:\\prompt Function:\\global:__jvmOrigPrompt -ErrorAction SilentlyContinue\n")
+			b.WriteString("}\n")
+			b.WriteString("function global:prompt {\n")
+			b.WriteString("  Invoke-JvmAutoUse\n")
+			b.WriteString("  if (Test-Path Function:\\global:__jvmOrigPrompt) {\n")
+			b.WriteString("    & global:__jvmOrigPrompt\n")
+			b.WriteString("  } else {\n")
+			b.WriteString("    \"PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) \"\n")
+			b.WriteString("  }\n")
+			b.WriteString("}\n")
 		}
 		return b.String(), nil
 

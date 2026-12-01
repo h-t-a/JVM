@@ -152,10 +152,12 @@ func TestReq001_11_CLIEndToEndFlow(t *testing.T) {
 		t.Fatalf("install 21: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 4. ls displays installed managed JDK
-	if code, out, errOut := run("ls"); code != 0 || !strings.Contains(out, "temurin") || !strings.Contains(out, "21.0.10+7") {
-		t.Fatalf("ls: code=%d out=%q err=%q", code, out, errOut)
+	// 4. ls displays installed managed JDK and highlights '*' even when JAVA_HOME points to ~/.jvm/current symlink ([REQ-002-05])
+	t.Setenv("JAVA_HOME", st.CurrentLink())
+	if code, out, errOut := run("ls"); code != 0 || !strings.Contains(out, "* temurin") || !strings.Contains(out, "(default)") {
+		t.Fatalf("ls with symlink JAVA_HOME: code=%d out=%q err=%q", code, out, errOut)
 	}
+	t.Setenv("JAVA_HOME", "")
 
 	// 5. __env zsh use (reading .jvmrc automatically) emits JAVA_HOME & PATH exports
 	if code, out, errOut := run("__env", "zsh", "use"); code != 0 || !strings.Contains(out, "export JAVA_HOME=") {

@@ -188,16 +188,31 @@ func (a *App) cmdList() error {
 
 	for _, jdk := range all {
 		marker := "  "
-		if activeHome != "" && filepath.Clean(activeHome) == filepath.Clean(jdk.JavaHome) {
+		if sameJavaHome(activeHome, jdk.JavaHome) {
 			marker = "* "
 		}
 		defTag := ""
-		if defaultHome != "" && filepath.Clean(defaultHome) == filepath.Clean(jdk.JavaHome) {
+		if sameJavaHome(defaultHome, jdk.JavaHome) {
 			defTag = " (default)"
 		}
 		fmt.Fprintf(a.Stdout, "%s%-10s %-18s [%s]%s  %s\n", marker, jdk.Vendor, jdk.Version, jdk.Kind, defTag, jdk.JavaHome)
 	}
 	return nil
+}
+
+func sameJavaHome(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca := filepath.Clean(a)
+	if r, err := filepath.EvalSymlinks(ca); err == nil {
+		ca = filepath.Clean(r)
+	}
+	cb := filepath.Clean(b)
+	if r, err := filepath.EvalSymlinks(cb); err == nil {
+		cb = filepath.Clean(r)
+	}
+	return ca == cb
 }
 
 func (a *App) cmdListRemote(ctx context.Context, args []string) error {
@@ -634,6 +649,8 @@ func (a *App) cmdDoctor() error {
 	}
 	if os.Getenv("JVM_MIRROR_TOKEN") != "" {
 		fmt.Fprintln(a.Stdout, "  [OK] Mirror auth:    JVM_MIRROR_TOKEN set ([REDACTED])")
+	} else if a.Download != nil && a.Download.HasNetrc() {
+		fmt.Fprintln(a.Stdout, "  [OK] Mirror auth:    .netrc configured ([REDACTED])")
 	}
 	return nil
 }
