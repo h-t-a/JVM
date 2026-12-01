@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/h-t-a/jvm/internal/config"
@@ -204,15 +205,33 @@ func sameJavaHome(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	ca := filepath.Clean(a)
-	if r, err := filepath.EvalSymlinks(ca); err == nil {
-		ca = filepath.Clean(r)
-	}
-	cb := filepath.Clean(b)
-	if r, err := filepath.EvalSymlinks(cb); err == nil {
-		cb = filepath.Clean(r)
+	ca := resolveJavaHomePath(a)
+	cb := resolveJavaHomePath(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func resolveJavaHomePath(p string) string {
+	cur := filepath.Clean(p)
+	// Since Go 1.23+ (winsymlink=1), filepath.EvalSymlinks does not expand Windows
+	// IO_REPARSE_TAG_MOUNT_POINT directory junctions, whereas os.Readlink reads them directly.
+	for range 8 {
+		target, err := os.Readlink(cur)
+		if err != nil || target == "" {
+			break
+		}
+		target = strings.TrimPrefix(target, `\??\`)
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
+	}
+	if evaled, err := filepath.EvalSymlinks(cur); err == nil {
+		cur = filepath.Clean(evaled)
+	}
+	return cur
 }
 
 func (a *App) cmdListRemote(ctx context.Context, args []string) error {
@@ -474,19 +493,11 @@ func (a *App) cmdCurrent() error {
 }
 
 func (a *App) lookupByHome(javaHome string) *store.InstalledJDK {
-	clean := filepath.Clean(javaHome)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		clean = filepath.Clean(resolved)
-	}
 	managed, _ := a.Store.ListManaged()
 	imported, _ := a.Store.ListImports()
 	all := append(append(managed, imported...), a.allSystemJDKs()...)
 	for _, jdk := range all {
-		candidate := filepath.Clean(jdk.JavaHome)
-		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
-			candidate = filepath.Clean(resolved)
-		}
-		if candidate == clean {
+		if sameJavaHome(javaHome, jdk.JavaHome) {
 			c := jdk
 			return &c
 		}

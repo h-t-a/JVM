@@ -152,10 +152,13 @@ func TestReq001_11_CLIEndToEndFlow(t *testing.T) {
 		t.Fatalf("install 21: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 4. ls displays installed managed JDK and highlights '*' even when JAVA_HOME points to ~/.jvm/current symlink ([REQ-002-05])
+	// 4. ls and current resolve JAVA_HOME even when it points to ~/.jvm/current symlink / Windows NTFS junction ([REQ-002-05])
 	t.Setenv("JAVA_HOME", st.CurrentLink())
 	if code, out, errOut := run("ls"); code != 0 || !strings.Contains(out, "* temurin") || !strings.Contains(out, "(default)") {
 		t.Fatalf("ls with symlink JAVA_HOME: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := run("current"); code != 0 || !strings.Contains(out, "temurin@21.0.10+7") {
+		t.Fatalf("current with symlink JAVA_HOME: code=%d out=%q err=%q", code, out, errOut)
 	}
 	t.Setenv("JAVA_HOME", "")
 
