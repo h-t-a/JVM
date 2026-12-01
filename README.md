@@ -20,7 +20,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/h-t-a/JV
 ```
 Or via Homebrew:
 ```sh
-brew install h-t-a/tap/jvm
+brew install --cask h-t-a/tap/jvm
 jvm init zsh --apply
 ```
 
