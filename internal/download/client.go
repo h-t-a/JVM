@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,9 @@ import (
 const (
 	maxMetadataBytes = 32 << 20 // 32 MiB
 	maxRedirects     = 10
+	maxRetryAttempts = 3
+	retryBaseDelay   = 150 * time.Millisecond
+	retryMaxDelay    = 1500 * time.Millisecond
 	userAgent        = "jvm-cli/0.1"
 )
 
@@ -28,6 +32,7 @@ const (
 type Options struct {
 	CACertPath  string
 	MirrorToken string
+	NetrcPath   string
 	Timeout     time.Duration
 }
 
@@ -35,10 +40,12 @@ type Options struct {
 type Client struct {
 	httpClient  *http.Client
 	mirrorToken string
+	netrc       *Netrc
 }
 
 // NewClient constructs a Client honoring system trust stores, optional corporate CA PEMs,
-// standard HTTP(S) proxy env vars, TLS 1.2+ minimum, and HTTPS-only redirect checks.
+// standard HTTP(S) proxy env vars, bounded keep-alive pools, TLS 1.2+ minimum,
+// .netrc fallback auth, and HTTPS-only redirect checks.
 func NewClient(opts Options) (*Client, error) {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
@@ -67,13 +74,28 @@ func NewClient(opts Options) (*Client, error) {
 		token = strings.TrimSpace(os.Getenv("JVM_MIRROR_TOKEN"))
 	}
 
+	netrcPath := strings.TrimSpace(opts.NetrcPath)
+	if netrcPath == "" {
+		netrcPath = ResolveNetrcPath()
+	}
+	// If $NETRC was explicitly set by user, surface parse/read errors; otherwise ignore missing default ~/.netrc.
+	netrcStore, netrcErr := LoadNetrc(netrcPath)
+	if netrcErr != nil && os.Getenv("NETRC") != "" {
+		return nil, netrcErr
+	}
+
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
 
+	// Bounded connection pool parameters per /pb-net-design (client idle 60s < typical upstream 65-90s LB idle).
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       16,
+		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -96,7 +118,7 @@ func NewClient(opts Options) (*Client, error) {
 			if req.URL.User != nil {
 				return errors.New("refused redirect containing embedded credentials")
 			}
-			// Never leak bearer tokens across different redirect hosts.
+			// Never leak bearer or .netrc credentials across different redirect origins.
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				req.Header.Del("Authorization")
 			}
@@ -107,7 +129,13 @@ func NewClient(opts Options) (*Client, error) {
 	return &Client{
 		httpClient:  hc,
 		mirrorToken: token,
+		netrc:       netrcStore,
 	}, nil
+}
+
+// HasNetrc reports whether host credentials were loaded from .netrc / _netrc.
+func (c *Client) HasNetrc() bool {
+	return c != nil && c.netrc != nil
 }
 
 // RedactSecret scrubs secret tokens from error or log messages.
@@ -116,6 +144,14 @@ func RedactSecret(msg, secret string) string {
 		return msg
 	}
 	return strings.ReplaceAll(msg, secret, "[REDACTED]")
+}
+
+func (c *Client) redactAll(msg string) string {
+	out := RedactSecret(msg, c.mirrorToken)
+	for _, s := range c.netrc.Secrets() {
+		out = RedactSecret(out, s)
+	}
+	return out
 }
 
 func (c *Client) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
@@ -129,79 +165,135 @@ func (c *Client) newRequest(ctx context.Context, rawURL string) (*http.Request, 
 	req.Header.Set("User-Agent", userAgent)
 	if c.mirrorToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.mirrorToken)
+	} else if login, pw, ok := c.netrc.Lookup(req.URL.Hostname()); ok {
+		req.SetBasicAuth(login, pw)
 	}
 	return req, nil
 }
 
-// FetchBytes performs a bounded HTTPS GET request and returns the response bytes.
-func (c *Client) FetchBytes(ctx context.Context, rawURL string) ([]byte, error) {
-	req, err := c.newRequest(ctx, rawURL)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, errors.New(RedactSecret(fmt.Sprintf("GET %s failed: %v", sanitizeURL(rawURL), err), c.mirrorToken))
-	}
-	defer resp.Body.Close()
+func isTransientStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned HTTP %d", sanitizeURL(rawURL), resp.StatusCode)
+func sleepJitter(ctx context.Context, attempt int) error {
+	ceiling := retryBaseDelay << attempt
+	if ceiling > retryMaxDelay {
+		ceiling = retryMaxDelay
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read response from %s: %w", sanitizeURL(rawURL), err)
+	wait := time.Duration(rand.Int64N(int64(ceiling) + 1))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	return body, nil
+}
+
+// FetchBytes performs a bounded HTTPS GET request with transient retry backoff and returns the response bytes.
+func (c *Client) FetchBytes(ctx context.Context, rawURL string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxRetryAttempts; attempt++ {
+		req, err := c.newRequest(ctx, rawURL)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, errors.New(c.redactAll(fmt.Sprintf("GET %s failed: %v", sanitizeURL(rawURL), err)))
+		}
+
+		if isTransientStatus(resp.StatusCode) && attempt+1 < maxRetryAttempts {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("GET %s returned HTTP %d", sanitizeURL(rawURL), resp.StatusCode)
+			if err := sleepJitter(ctx, attempt); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("GET %s returned HTTP %d", sanitizeURL(rawURL), code)
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read response from %s: %w", sanitizeURL(rawURL), err)
+		}
+		return body, nil
+	}
+	return nil, lastErr
 }
 
 // DownloadVerified streams an HTTPS resource to destPath while verifying its SHA-256 digest.
-// On any error or digest mismatch, destPath is immediately removed.
+// Transient 429/502/503/504 statuses are retried with full-jitter exponential backoff;
+// on any final error or digest mismatch, destPath is immediately removed.
 func (c *Client) DownloadVerified(ctx context.Context, rawURL, destPath, expectedSHA256 string) error {
 	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if !config.IsValidSHA256(expected) {
 		return fmt.Errorf("mandatory 64-char hex SHA-256 checksum is missing or invalid")
 	}
-	req, err := c.newRequest(ctx, rawURL)
-	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return errors.New(RedactSecret(fmt.Sprintf("download %s failed: %v", sanitizeURL(rawURL), err), c.mirrorToken))
-	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s returned HTTP %d", sanitizeURL(rawURL), resp.StatusCode)
-	}
+	var lastErr error
+	for attempt := 0; attempt < maxRetryAttempts; attempt++ {
+		req, err := c.newRequest(ctx, rawURL)
+		if err != nil {
+			return err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return errors.New(c.redactAll(fmt.Sprintf("download %s failed: %v", sanitizeURL(rawURL), err)))
+		}
 
-	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temp file %s: %w", destPath, err)
-	}
+		if isTransientStatus(resp.StatusCode) && attempt+1 < maxRetryAttempts {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("download %s returned HTTP %d", sanitizeURL(rawURL), resp.StatusCode)
+			if err := sleepJitter(ctx, attempt); err != nil {
+				return err
+			}
+			continue
+		}
 
-	cleanup := func() {
-		_ = f.Close()
-		_ = os.Remove(destPath)
-	}
+		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
+			_ = resp.Body.Close()
+			return fmt.Errorf("download %s returned HTTP %d", sanitizeURL(rawURL), code)
+		}
 
-	hasher := sha256.New()
-	if _, err := io.Copy(f, io.TeeReader(resp.Body, hasher)); err != nil {
-		cleanup()
-		return fmt.Errorf("stream download from %s: %w", sanitizeURL(rawURL), err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("flush download %s: %w", destPath, err)
-	}
+		f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = resp.Body.Close()
+			return fmt.Errorf("create temp file %s: %w", destPath, err)
+		}
 
-	actual := hex.EncodeToString(hasher.Sum(nil))
-	if actual != expected {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("SHA-256 verification failed for %s: expected %s, got %s", sanitizeURL(rawURL), expected, actual)
+		hasher := sha256.New()
+		_, copyErr := io.Copy(f, io.TeeReader(resp.Body, hasher))
+		_ = resp.Body.Close()
+		closeErr := f.Close()
+		if copyErr != nil {
+			_ = os.Remove(destPath)
+			return fmt.Errorf("stream download from %s: %w", sanitizeURL(rawURL), copyErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(destPath)
+			return fmt.Errorf("flush download %s: %w", destPath, closeErr)
+		}
+
+		actual := hex.EncodeToString(hasher.Sum(nil))
+		if actual != expected {
+			_ = os.Remove(destPath)
+			return fmt.Errorf("SHA-256 verification failed for %s: expected %s, got %s", sanitizeURL(rawURL), expected, actual)
+		}
+		return nil
 	}
-	return nil
+	return lastErr
 }
 
 func sanitizeURL(raw string) string {

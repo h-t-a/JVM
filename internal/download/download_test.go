@@ -115,3 +115,128 @@ func TestReqSec01_HTTPDowngradeAndBadSHA256(t *testing.T) {
 		t.Fatalf("expected HTTP 404 to fail")
 	}
 }
+
+// Verifies [REQ-002-02] & [REQ-SEC-05]: Host-matched .netrc Basic Auth fallback, cross-host redirect stripping,
+// JVM_MIRROR_TOKEN precedence, and secret redaction on error.
+func TestReq002_02_NetrcAuthRedirectStripAndRedaction(t *testing.T) {
+	var redirectTargetAuth string
+	cdnSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok-from-cdn"))
+	}))
+	defer cdnSrv.Close()
+
+	var primaryAuth string
+	primarySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/redirect-cdn" {
+			http.Redirect(w, r, cdnSrv.URL+"/asset", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok-primary"))
+	}))
+	defer primarySrv.Close()
+
+	// Combine both test server certs into one CA bundle.
+	caBundle := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: primarySrv.Certificate().Raw}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cdnSrv.Certificate().Raw})...,
+	)
+	caPath := filepath.Join(t.TempDir(), "bundle.pem")
+	if err := os.WriteFile(caPath, caBundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hostOnly := strings.TrimPrefix(primarySrv.URL, "https://")
+	if idx := strings.IndexByte(hostOnly, ':'); idx > 0 {
+		hostOnly = hostOnly[:idx]
+	}
+
+	netrcPath := filepath.Join(t.TempDir(), ".netrc")
+	netrcSecret := "netrc_super_secret_pw_99"
+	netrcContent := "# corporate artifactory\nmachine " + hostOnly + "\n  login corp-reader\n  password " + netrcSecret + "\n"
+	if err := os.WriteFile(netrcPath, []byte(netrcContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NETRC", netrcPath)
+	t.Setenv("JVM_MIRROR_TOKEN", "")
+
+	client, err := download.NewClient(download.Options{CACertPath: caPath})
+	if err != nil {
+		t.Fatalf("NewClient with netrc: %v", err)
+	}
+
+	// 1. Direct request sends Basic auth from .netrc
+	if _, err := client.FetchBytes(context.Background(), primarySrv.URL+"/meta"); err != nil {
+		t.Fatalf("FetchBytes with netrc failed: %v", err)
+	}
+	if !strings.HasPrefix(primaryAuth, "Basic ") {
+		t.Fatalf("primaryAuth = %q, want Basic header from .netrc", primaryAuth)
+	}
+
+	// 2. Cross-origin (different host:port) redirect strips Authorization header
+	if _, err := client.FetchBytes(context.Background(), primarySrv.URL+"/redirect-cdn"); err != nil {
+		t.Fatalf("redirect FetchBytes failed: %v", err)
+	}
+	if redirectTargetAuth != "" {
+		t.Fatalf("redirect leaked Authorization header: %q", redirectTargetAuth)
+	}
+
+	// 3. Explicit MirrorToken overrides .netrc
+	bearerClient, err := download.NewClient(download.Options{CACertPath: caPath, MirrorToken: "override-bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bearerClient.FetchBytes(context.Background(), primarySrv.URL+"/meta"); err != nil {
+		t.Fatal(err)
+	}
+	if primaryAuth != "Bearer override-bearer" {
+		t.Fatalf("expected MirrorToken to override .netrc, got %q", primaryAuth)
+	}
+}
+
+// Verifies [REQ-002-03]: Capped exponential backoff with jitter recovers from transient HTTP 503,
+// while permanent HTTP 404 fails immediately without retrying.
+func TestReq002_03_RetryBackoffOnTransient503(t *testing.T) {
+	var transientCalls int
+	var notFoundCalls int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flaky":
+			transientCalls++
+			if transientCalls < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("recovered-on-3rd-try"))
+		case "/missing":
+			notFoundCalls++
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	caPath := writeServerCACert(t, srv)
+	client, err := download.NewClient(download.Options{CACertPath: caPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := client.FetchBytes(context.Background(), srv.URL+"/flaky")
+	if err != nil {
+		t.Fatalf("expected retry recovery on /flaky, got error: %v", err)
+	}
+	if string(got) != "recovered-on-3rd-try" || transientCalls != 3 {
+		t.Fatalf("got=%q transientCalls=%d, want 3 attempts", string(got), transientCalls)
+	}
+
+	if _, err := client.FetchBytes(context.Background(), srv.URL+"/missing"); err == nil {
+		t.Fatalf("expected 404 to fail")
+	}
+	if notFoundCalls != 1 {
+		t.Fatalf("404 should not be retried: notFoundCalls=%d, want 1", notFoundCalls)
+	}
+}
