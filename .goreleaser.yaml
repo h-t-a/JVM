@@ -43,8 +43,10 @@ checksum:
   name_template: "SHA256SUMS"
   algorithm: sha256
 
-brews:
+homebrew_casks:
   - name: jvm
+    binaries:
+      - jvm
     repository:
       owner: h-t-a
       name: homebrew-tap
@@ -53,13 +55,9 @@ brews:
     description: "Cross-platform, fail-closed Java Version Manager with multi-vendor and corporate mirror support"
     license: "MIT"
     skip_upload: "{{ if .Env.HOMEBREW_TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
-    install: |
-      bin.install "jvm"
     caveats: |
       Initialize your shell integration:
         jvm init zsh --apply
-    test: |
-      system "#{bin}/jvm", "version"
 
 scoops:
   - name: jvm
